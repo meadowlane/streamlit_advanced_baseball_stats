@@ -296,7 +296,11 @@ def _compute_traditional_stats(df: pd.DataFrame) -> dict[str, float | int | None
 
     avg = round(hits / ab, 3) if ab > 0 else None
     obp_denominator = ab + walks + hbp + sac_flies
-    obp = round((hits + walks + hbp) / obp_denominator, 3) if obp_denominator > 0 else None
+    obp = (
+        round((hits + walks + hbp) / obp_denominator, 3)
+        if obp_denominator > 0
+        else None
+    )
     total_bases = singles + (2 * doubles) + (3 * triples) + (4 * hr)
     slg = round(total_bases / ab, 3) if ab > 0 else None
     ops = round(obp + slg, 3) if obp is not None and slg is not None else None

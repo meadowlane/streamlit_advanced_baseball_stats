@@ -39,6 +39,7 @@ streamlit run app.py
 
 ## Data Sources & Performance Notes
 - Data is loaded via [`pybaseball`](https://github.com/jldbc/pybaseball), which wraps Baseball Savant and FanGraphs endpoints.
+- **FanGraphs leaderboards:** the latest `pybaseball` release still scrapes FanGraphs' retired `/leaders-legacy.aspx` page, which now fails — so season batting/pitching stats (and `wRC+`) fall back to `data/fangraphs_api.py`, a thin client for FanGraphs' modern JSON leaderboard API that returns the same columns. If pybaseball is ever fixed upstream, its result is used first and the fallback simply goes unused.
 - External upstream availability/latency can affect load times and completeness.
 - The app uses Streamlit caching (`st.cache_data`) plus prepared-data memoization to reduce repeated network calls and dataframe preprocessing.
 

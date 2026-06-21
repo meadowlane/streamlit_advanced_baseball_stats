@@ -932,7 +932,9 @@ def render_pitch_zone_chart(
                 key="pitch_zone_pitch_types_advanced",
             )
 
-        conflict_note = _pitch_zone_hand_conflict_note(role, active_filters, hand_filter)
+        conflict_note = _pitch_zone_hand_conflict_note(
+            role, active_filters, hand_filter
+        )
         if conflict_note:
             st.warning(conflict_note)
             return

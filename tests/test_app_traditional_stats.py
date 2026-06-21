@@ -61,7 +61,9 @@ def test_no_filters_keep_fangraphs_traditional_stats():
             "wRC+": 171,
         }
     )
-    filtered_df = pd.DataFrame({"events": ["home_run", "home_run", "walk", "strikeout"]})
+    filtered_df = pd.DataFrame(
+        {"events": ["home_run", "home_run", "walk", "strikeout"]}
+    )
 
     result = helper({}, player_row, filtered_df, False)
 

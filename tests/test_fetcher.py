@@ -1,6 +1,6 @@
 """Unit tests for data/fetcher.py — all network calls are mocked."""
 
-from unittest.mock import patch
+from unittest.mock import call, patch
 import pandas as pd
 import pytest
 
@@ -125,29 +125,53 @@ class TestFetchBattingStats:
         mock_cache.assert_called_once()
         mock_batting.assert_called_once_with(2024, qual=10)
 
-    @patch("data.fetcher._last_completed_season_year", return_value=2025)
+    @patch("data.fetcher.fangraphs_api.fetch_batting_stats")
+    @patch("data.fetcher._latest_available_season_year", return_value=2025)
     @patch("data.fetcher.pb.batting_stats")
     @patch("data.fetcher.pb.cache.enable")
-    def test_future_season_skips_pybaseball_and_returns_empty(
-        self, mock_cache, mock_batting, _mock_last
+    def test_future_season_skips_fetch_and_returns_empty(
+        self, mock_cache, mock_batting, _mock_last, mock_api
     ):
         df = _fetch_batting_stats(2026)
         assert df.empty
         assert "warning" in df.attrs
         mock_batting.assert_not_called()
+        mock_api.assert_not_called()
         mock_cache.assert_not_called()
 
-    @patch("data.fetcher._last_completed_season_year", return_value=2025)
+    @patch(
+        "data.fetcher.fangraphs_api.fetch_batting_stats",
+        side_effect=ValueError("api down"),
+    )
+    @patch("data.fetcher._latest_available_season_year", return_value=2025)
     @patch("data.fetcher.pb.batting_stats", side_effect=ValueError("parse error"))
     @patch("data.fetcher.pb.cache.enable")
-    def test_pybaseball_error_returns_empty_with_warning(
-        self, mock_cache, mock_batting, _mock_last
+    def test_all_sources_failing_returns_empty_with_warning(
+        self, mock_cache, mock_batting, _mock_last, mock_api
     ):
         df = _fetch_batting_stats(2025)
         assert df.empty
         assert "warning" in df.attrs
         mock_cache.assert_called_once()
-        mock_batting.assert_called_once_with(2025, qual=50)
+        # Strict qualifier (50) then relaxed (1) are attempted on both sources.
+        assert mock_batting.call_args_list[0] == call(2025, qual=50)
+        assert mock_api.call_args_list[0] == call(2025, qual=50)
+
+    @patch("data.fetcher.fangraphs_api.fetch_batting_stats")
+    @patch("data.fetcher._latest_available_season_year", return_value=2025)
+    @patch(
+        "data.fetcher.pb.batting_stats", side_effect=ValueError("legacy endpoint gone")
+    )
+    @patch("data.fetcher.pb.cache.enable")
+    def test_falls_back_to_fangraphs_api_when_pybaseball_fails(
+        self, mock_cache, mock_batting, _mock_last, mock_api
+    ):
+        mock_api.return_value = _make_batting_df()
+        df = _fetch_batting_stats(2025)
+        assert not df.empty
+        for col in CORE_STAT_COLS:
+            assert col in df.columns
+        mock_api.assert_called_once_with(2025, qual=50)
 
 
 # ---------------------------------------------------------------------------
@@ -246,13 +270,34 @@ class TestFetchFgBattingWrcPlus:
         assert pd.api.types.is_numeric_dtype(df["wRC+"])
         assert df["name_team_key"].iloc[0] == "aaron judge|NYY"
 
+    @patch(
+        "data.fetcher.fangraphs_api.fetch_batting_stats",
+        side_effect=RuntimeError("api down"),
+    )
     @patch("data.fetcher.pb.batting_stats", side_effect=RuntimeError("rate limited"))
     @patch("data.fetcher.pb.cache.enable")
-    def test_batting_stats_error_returns_empty(self, mock_cache, mock_batting):
+    def test_batting_stats_error_returns_empty(
+        self, mock_cache, mock_batting, mock_api
+    ):
         df = _fetch_fg_batting_wrc_plus(2024)
         assert df.empty
         mock_cache.assert_called_once()
         mock_batting.assert_called_once_with(2024)
+        mock_api.assert_called_once_with(2024)
+
+    @patch("data.fetcher.fangraphs_api.fetch_batting_stats")
+    @patch("data.fetcher.pb.batting_stats", side_effect=RuntimeError("legacy gone"))
+    @patch("data.fetcher.pb.cache.enable")
+    def test_wrc_plus_falls_back_to_fangraphs_api(
+        self, mock_cache, mock_batting, mock_api
+    ):
+        mock_api.return_value = pd.DataFrame(
+            [{"IDfg": 1001, "Name": "Aaron Judge", "Team": "NYY", "wRC+": 176}]
+        )
+        df = _fetch_fg_batting_wrc_plus(2024)
+        assert not df.empty
+        assert int(df["wRC+"].iloc[0]) == 176
+        mock_api.assert_called_once_with(2024)
 
     @patch("data.fetcher.pb.batting_stats")
     @patch("data.fetcher.pb.cache.enable")
@@ -381,29 +426,51 @@ class TestFetchPitchingStats:
         _fetch_pitching_stats(2024)
         mock_pitching.assert_called_once_with(2024, qual=20)
 
-    @patch("data.fetcher._last_completed_season_year", return_value=2025)
+    @patch("data.fetcher.fangraphs_api.fetch_pitching_stats")
+    @patch("data.fetcher._latest_available_season_year", return_value=2025)
     @patch("data.fetcher.pb.pitching_stats")
     @patch("data.fetcher.pb.cache.enable")
     def test_fetch_pitching_stats_future_season_returns_empty(
-        self, mock_cache, mock_pitching, _mock_last
+        self, mock_cache, mock_pitching, _mock_last, mock_api
     ):
         df = _fetch_pitching_stats(2026)
         assert df.empty
         assert "warning" in df.attrs
         mock_pitching.assert_not_called()
+        mock_api.assert_not_called()
         mock_cache.assert_not_called()
 
-    @patch("data.fetcher._last_completed_season_year", return_value=2025)
+    @patch(
+        "data.fetcher.fangraphs_api.fetch_pitching_stats",
+        side_effect=ValueError("api down"),
+    )
+    @patch("data.fetcher._latest_available_season_year", return_value=2025)
     @patch("data.fetcher.pb.pitching_stats", side_effect=ValueError("parse error"))
     @patch("data.fetcher.pb.cache.enable")
-    def test_pybaseball_error_returns_empty_with_warning(
-        self, mock_cache, mock_pitching, _mock_last
+    def test_all_sources_failing_returns_empty_with_warning(
+        self, mock_cache, mock_pitching, _mock_last, mock_api
     ):
         df = _fetch_pitching_stats(2025)
         assert df.empty
         assert "warning" in df.attrs
         mock_cache.assert_called_once()
-        mock_pitching.assert_called_once_with(2025, qual=20)
+        assert mock_pitching.call_args_list[0] == call(2025, qual=20)
+        assert mock_api.call_args_list[0] == call(2025, qual=20)
+
+    @patch("data.fetcher.fangraphs_api.fetch_pitching_stats")
+    @patch("data.fetcher._latest_available_season_year", return_value=2025)
+    @patch(
+        "data.fetcher.pb.pitching_stats",
+        side_effect=ValueError("legacy endpoint gone"),
+    )
+    @patch("data.fetcher.pb.cache.enable")
+    def test_falls_back_to_fangraphs_api_when_pybaseball_fails(
+        self, mock_cache, mock_pitching, _mock_last, mock_api
+    ):
+        mock_api.return_value = _make_batting_df()
+        df = _fetch_pitching_stats(2025)
+        assert not df.empty
+        mock_api.assert_called_once_with(2025, qual=20)
 
     @patch("data.fetcher.pb.pitching_stats")
     @patch("data.fetcher.pb.cache.enable")
