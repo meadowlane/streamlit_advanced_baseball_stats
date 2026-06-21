@@ -8,6 +8,8 @@ import pybaseball as pb  # type: ignore[import-untyped]
 import pandas as pd
 from pybaseball import playerid_reverse_lookup
 
+from data import fangraphs_api
+
 # Cache TTLs
 _TTL_STATS = 3600  # 1 h — season stats refresh once an hour during the season
 _TTL_IDS = 86400  # 24 h — player ID mappings are stable across a season
@@ -71,9 +73,31 @@ _FG_WRC_PLUS_COLS = [
 ]
 
 
-def _last_completed_season_year() -> int:
-    """Return the most recent season that may have stats available."""
+def _latest_available_season_year() -> int:
+    """Return the most recent season that may have stats available.
+
+    This is the *current* calendar year: in-season stats accumulate as games
+    are played, so the live year is a valid (if partial) request. Anything
+    beyond it has no data and should be short-circuited to an empty frame.
+    """
     return dt.date.today().year
+
+
+def _dedupe_quals(*quals: int) -> list[int]:
+    """Return the given qualifier thresholds with duplicates removed, in order.
+
+    Lets callers attempt a strict qualifier first and relax to a looser one
+    (useful early in a season when few players have qualified) without issuing
+    a redundant request when the two thresholds coincide.
+    """
+    seen: set[int] = set()
+    ordered: list[int] = []
+    for qual in quals:
+        q = int(qual)
+        if q not in seen:
+            seen.add(q)
+            ordered.append(q)
+    return ordered
 
 
 def _empty_batting_stats_df(season: int, reason: str | None = None) -> pd.DataFrame:
@@ -99,31 +123,48 @@ def _empty_pitching_stats_df(season: int, reason: str | None = None) -> pd.DataF
 # ---------------------------------------------------------------------------
 
 
+def _fetch_fg_batting_frame(season_int: int, min_pa: int) -> pd.DataFrame | None:
+    """Fetch a season batting leaderboard, trying each data source per qualifier.
+
+    Source order per qualifier: pybaseball (works when FanGraphs' legacy
+    endpoint is reachable), then the FanGraphs JSON API (the workaround used
+    when that endpoint has been retired). The qualifier is relaxed to 1 if the
+    strict threshold returns nothing.
+    """
+    for qual in _dedupe_quals(min_pa, 1):
+        try:
+            df = pb.batting_stats(season_int, qual=qual)
+            if df is not None and not df.empty:
+                return df
+        except Exception:
+            pass
+        try:
+            df = fangraphs_api.fetch_batting_stats(season_int, qual=qual)
+            if df is not None and not df.empty:
+                return df
+        except Exception:
+            pass
+    return None
+
+
 @lru_cache(maxsize=4)
 def _fetch_batting_stats(season: int, min_pa: int = 50) -> pd.DataFrame:
     """Return FanGraphs season batting stats for all qualified batters."""
     season_int = int(season)
-    if season_int > _last_completed_season_year():
+    if season_int > _latest_available_season_year():
         return _empty_batting_stats_df(
             season_int,
             reason=f"No batting stats available for {season_int} yet.",
         )
 
     pb.cache.enable()
-    try:
-        return _ensure_traditional_slash_stats(
-            pb.batting_stats(season_int, qual=min_pa)
-        )
-    except Exception:
-        try:
-            return _ensure_traditional_slash_stats(
-                pb.batting_stats(season_int, qual=1)
-            )
-        except Exception:
-            return _empty_batting_stats_df(
-                season_int,
-                reason=f"No batting stats available for {season_int} yet.",
-            )
+    df = _fetch_fg_batting_frame(season_int, min_pa)
+    if df is not None and not df.empty:
+        return _ensure_traditional_slash_stats(df)
+    return _empty_batting_stats_df(
+        season_int,
+        reason=f"No batting stats available for {season_int} yet.",
+    )
 
 
 def _safe_divide(numer: pd.Series, denom: pd.Series) -> pd.Series:
@@ -234,14 +275,19 @@ def _empty_fg_wrc_plus_df() -> pd.DataFrame:
 def _fetch_fg_batting_wrc_plus(season: int) -> pd.DataFrame:
     """Return a slim FanGraphs batting table with season/player keys + wRC+."""
     season_int = int(season)
-    if season_int > _last_completed_season_year():
+    if season_int > _latest_available_season_year():
         return _empty_fg_wrc_plus_df()
 
     pb.cache.enable()
     try:
         df = pb.batting_stats(season_int)
+        if df is None or df.empty:
+            raise ValueError("empty pybaseball batting frame")
     except Exception:
-        return _empty_fg_wrc_plus_df()
+        try:
+            df = fangraphs_api.fetch_batting_stats(season_int)
+        except Exception:
+            return _empty_fg_wrc_plus_df()
 
     if df.empty:
         return _empty_fg_wrc_plus_df()
@@ -284,45 +330,75 @@ def _fetch_fg_batting_wrc_plus(season: int) -> pd.DataFrame:
     return out[_FG_WRC_PLUS_COLS].copy()
 
 
+def _season_date_range(season: int) -> tuple[str, str]:
+    """Return (start, end) ISO dates for a season, clamped to today.
+
+    For the in-progress season the nominal end (Nov 30) is in the future;
+    requesting future dates wastes time and can confuse the upstream API, so we
+    cap the end at today.
+    """
+    start = f"{season}-03-01"
+    nominal_end = dt.date(int(season), 11, 30)
+    end = min(nominal_end, dt.date.today())
+    return start, end.isoformat()
+
+
 def _fetch_statcast_batter(player_mlbam_id: int, season: int) -> pd.DataFrame:
     """Return raw Statcast pitch-level events for one batter for a full season."""
     pb.cache.enable()
-    start = f"{season}-03-01"
-    end = f"{season}-11-30"
+    start, end = _season_date_range(season)
     df = pb.statcast_batter(start, end, player_mlbam_id)
     # Keep only columns that exist in the response (Statcast schema can vary by year)
     cols = [c for c in BATTER_KEEP_COLS if c in df.columns]
     return df[cols].copy()
 
 
+def _fetch_fg_pitching_frame(season_int: int, min_ip: int) -> pd.DataFrame | None:
+    """Fetch a season pitching leaderboard, trying each data source per qualifier.
+
+    Mirrors :func:`_fetch_fg_batting_frame`: pybaseball first, then the
+    FanGraphs JSON API, relaxing the innings qualifier to 1 if needed.
+    """
+    for qual in _dedupe_quals(min_ip, 1):
+        try:
+            df = pb.pitching_stats(season_int, qual=qual)
+            if df is not None and not df.empty:
+                return df
+        except Exception:
+            pass
+        try:
+            df = fangraphs_api.fetch_pitching_stats(season_int, qual=qual)
+            if df is not None and not df.empty:
+                return df
+        except Exception:
+            pass
+    return None
+
+
 @lru_cache(maxsize=4)
 def _fetch_pitching_stats(season: int, min_ip: int = 20) -> pd.DataFrame:
     """Return FanGraphs season pitching stats for all qualified pitchers."""
     season_int = int(season)
-    if season_int > _last_completed_season_year():
+    if season_int > _latest_available_season_year():
         return _empty_pitching_stats_df(
             season_int,
             reason=f"No pitching stats available for {season_int} yet.",
         )
 
     pb.cache.enable()
-    try:
-        return pb.pitching_stats(season_int, qual=min_ip)
-    except Exception:
-        try:
-            return pb.pitching_stats(season_int, qual=1)
-        except Exception:
-            return _empty_pitching_stats_df(
-                season_int,
-                reason=f"No pitching stats available for {season_int} yet.",
-            )
+    df = _fetch_fg_pitching_frame(season_int, min_ip)
+    if df is not None and not df.empty:
+        return df
+    return _empty_pitching_stats_df(
+        season_int,
+        reason=f"No pitching stats available for {season_int} yet.",
+    )
 
 
 def _fetch_statcast_pitcher(player_mlbam_id: int, season: int) -> pd.DataFrame:
     """Return raw Statcast pitch-level events for one pitcher for a full season."""
     pb.cache.enable()
-    start = f"{season}-03-01"
-    end = f"{season}-11-30"
+    start, end = _season_date_range(season)
     df = pb.statcast_pitcher(start, end, player_mlbam_id)
     cols = [c for c in PITCHER_KEEP_COLS if c in df.columns]
     return df[cols].copy()
